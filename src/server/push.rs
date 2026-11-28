@@ -105,8 +105,9 @@ impl StatusChange {
     }
 
     /// An Idle entered from Stopped (a resume) or Starting (a launch reaching its prompt, or a
-    /// cancelled Retry's rollback) ended no turn, so it is no idle cue (#5977). The browser's
-    /// list-based tracker applies the same rule (web/src/lib/statusSounds.ts).
+    /// cancelled Retry's rollback) ended no turn, so it is no idle cue (#5977). The dashboard's
+    /// list-based tracker (web/src/lib/statusSounds.ts) still sounds one until #6183 skips it
+    /// there too.
     pub fn resumes_a_stop(&self) -> bool {
         self.new == Status::Idle && matches!(self.old, Status::Stopped | Status::Starting)
     }
