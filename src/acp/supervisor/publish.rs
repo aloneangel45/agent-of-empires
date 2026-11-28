@@ -47,10 +47,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.publish_next(session_id, &Event::AgentStartupError { message, cause });
     }
 
-    /// Allocate a startup error's seq and queue it; the receipt waits for the store.
-    pub(crate) fn queue_startup_error(&self, session_id: &str, message: String) -> Persisted {
+    /// Allocate a startup error's seq and queue it; the receipt waits for the store. `held` is
+    /// dropped once the seq is allocated: [`Self::latest_seq`] sees it from then, and queueing
+    /// can wait on a full write queue.
+    pub(crate) fn queue_startup_error<H>(
+        &self,
+        session_id: &str,
+        message: String,
+        held: H,
+    ) -> Persisted {
         let event = Event::startup_error(message);
         publish_with_next_seq(&self.next_seqs, session_id, |seq| {
+            drop(held);
             self.sink.queue_persisted(session_id, seq, &event)
         })
     }
