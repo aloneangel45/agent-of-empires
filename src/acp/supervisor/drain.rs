@@ -1099,7 +1099,10 @@ impl<S: BroadcastSink> Drain<S> {
         })
         .await;
         match &resolved {
-            Ok(cfg) => refresh_spawn_model_effort(config, cfg.acp.acp_defaults_for(&agent)),
+            Ok(cfg) => {
+                refresh_spawn_model_effort(config, cfg.acp.acp_defaults_for(&agent));
+                config.adapter_env_settings = (&cfg.acp).into();
+            }
             Err(e) => warn!(
                 target: "acp.supervisor",
                 session = %session_id,
@@ -3100,6 +3103,35 @@ mod tests {
             })
             .collect();
         assert_eq!(names, ["home"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn respawn_rereads_the_adapter_env_settings() {
+        use crate::acp::agent_compat::AdapterEnvSettings;
+        use crate::session::config::ThinkingDisplay;
+
+        let (_home, _temp) = isolate_home();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            "[acp]\nclaude_todo_tools = false\nclaude_thinking_display = \"omitted\"\n",
+        )
+        .unwrap();
+
+        let mut config = runner_config(worker_registry::socket_path_for("s-adapter-env").unwrap());
+        config.adapter_env_settings = AdapterEnvSettings::default();
+        Drain::<VecSink>::refresh_launch_env("s-adapter-env", &mut config, Default::default())
+            .await;
+
+        assert_eq!(
+            config.adapter_env_settings,
+            AdapterEnvSettings {
+                claude_todo_tools: false,
+                claude_thinking_display: ThinkingDisplay::Omitted,
+            }
+        );
     }
 
     #[tokio::test]
