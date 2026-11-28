@@ -1089,13 +1089,16 @@ impl RetryStartingGuard {
         ));
     }
 
-    /// The launch failed with `error`. A cancelled launch or one another worker won is not
-    /// the Agent failing, as for the reconciler's `report_spawn_failure`.
+    /// The launch failed with `error`. A cancelled launch, one another worker won, or one a rate
+    /// limit rejected is not the Agent failing, as for the reconciler's `report_spawn_failure`:
+    /// the supervisor already parked a rate-limited session, and a startup error would bury it.
     pub(crate) fn fail(mut self, agent: &str, error: &crate::acp::supervisor::SupervisorError) {
-        use crate::acp::supervisor::SupervisorError;
+        use crate::acp::{acp_client::AcpError, supervisor::SupervisorError};
         if !matches!(
             error,
-            SupervisorError::AlreadyRunning(_) | SupervisorError::SpawnCancelled(_)
+            SupervisorError::AlreadyRunning(_)
+                | SupervisorError::SpawnCancelled(_)
+                | SupervisorError::Acp(AcpError::RateLimited(_))
         ) {
             self.failure = Some(format!(
                 "Failed to start structured view agent {agent:?}: {error}"
@@ -3089,8 +3092,8 @@ mod tests {
     }
 
     /// #5977: a failed Retry from a resumed stop publishes the Agent's startup error, and a
-    /// launch that was cancelled or that another worker won publishes nothing and puts back the
-    /// `Idle` the resume saved, as a rollback rather than a turn ending.
+    /// launch that was cancelled, that another worker won or that a rate limit rejected
+    /// publishes nothing and puts back the `Idle` the resume saved, as a rollback.
     #[tokio::test]
     #[serial_test::serial]
     async fn only_a_resumed_stops_own_failure_is_published() {
@@ -3102,6 +3105,14 @@ mod tests {
             SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn("boom".into())),
             SupervisorError::SpawnCancelled("s".into()),
             SupervisorError::AlreadyRunning("s".into()),
+            // The supervisor already parked it: Stopped{rate_limited} follows from its frames.
+            SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(Box::new(
+                crate::acp::state::RateLimitInfo {
+                    status: "limited".into(),
+                    resets_at: None,
+                    kind: "usage".into(),
+                },
+            ))),
         ] {
             let mut inst = stopped_structured_instance();
             inst.status = Status::Idle;
@@ -3133,6 +3144,7 @@ mod tests {
             got,
             [
                 (1, Status::Starting, false),
+                (0, Status::Idle, true),
                 (0, Status::Idle, true),
                 (0, Status::Idle, true)
             ]
