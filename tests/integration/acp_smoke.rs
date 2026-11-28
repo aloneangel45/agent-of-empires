@@ -70,6 +70,7 @@ async fn shim_agent_round_trips_approval_allow() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("approve".into()))
@@ -193,6 +194,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("choice".into()))
@@ -312,6 +314,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("dismiss".into()))
@@ -409,6 +412,7 @@ async fn shim_agent_round_trips_fs() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("fs".into()))
@@ -506,6 +510,7 @@ async fn shim_agent_round_trips_terminal() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("term".into()))
@@ -615,6 +620,7 @@ async fn shim_agent_set_mode_emits_current_mode_changed() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("set-mode".into()))
@@ -708,6 +714,7 @@ async fn shim_agent_emits_rate_limit_event() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
 
     let mut client = AcpClient::spawn(config, AcpSessionId("rl".into()))

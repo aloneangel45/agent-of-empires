@@ -84,6 +84,7 @@ async fn list_with_spec(
         degraded: None,
         claude_store_pin: None,
         base_host_environment,
+        adapter_env_settings: (&cfg.acp).into(),
     };
     list_native_sessions(config, owned).await
 }

@@ -587,6 +587,29 @@ pub struct AcpConfig {
         summary = "Banners in the conversation, like usage warnings or a model switch. Errors always stay until dismissed."
     )]
     pub notice_display: NoticeDisplay,
+    /// Whether AoE sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` for the Claude
+    /// adapter. Claude 5.x models only get the todo tools that fill the plan
+    /// strip with it. Off omits the variable and leaves Claude's own
+    /// model-based default; it never forces the tools off. Read when a worker
+    /// spawns, so a running worker keeps its old value.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Claude todo tools",
+        widget = "toggle",
+        summary = "Gives Claude 5 models the todo tools that fill the plan strip. Applies to new or respawned workers; running workers keep their old value. Off leaves Claude's own model-based default."
+    )]
+    pub claude_todo_tools: bool,
+    /// Value of `CLAUDE_CODE_THINKING_DISPLAY` for the Claude adapter. Claude
+    /// 5.x models default to `omitted`, which hides thinking text. Read when a
+    /// worker spawns, so a running worker keeps its old value.
+    #[serde(default)]
+    #[setting(
+        label = "Claude thinking display",
+        widget = "select",
+        options = "summarized:Summarized,omitted:Omitted",
+        summary = "Whether Claude shows summarized thinking or omits it. Applies to new or respawned workers; running workers keep their old value."
+    )]
+    pub claude_thinking_display: ThinkingDisplay,
     /// Seconds before an info or warning notice auto-dismisses when agent
     /// notices are set to auto-dismiss. Capped at 2147483 so the web
     /// dashboard's `setTimeout` delay (a signed 32-bit millisecond count)
@@ -768,6 +791,8 @@ impl Default for AcpConfig {
             compaction_reminder: false,
             compaction_reminder_percent: default_compaction_reminder_percent(),
             notice_display: NoticeDisplay::default(),
+            claude_todo_tools: true,
+            claude_thinking_display: ThinkingDisplay::default(),
             notice_timeout_secs: default_notice_timeout_secs(),
             silent_orphan_grace_secs: default_silent_orphan_grace_secs(),
             auto_stop_idle_secs: default_acp_auto_stop_idle_secs(),
@@ -2133,6 +2158,24 @@ pub enum NoticeDisplay {
     Persistent,
     Timeout,
     Hidden,
+}
+
+/// See `AcpConfig::claude_thinking_display`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingDisplay {
+    #[default]
+    Summarized,
+    Omitted,
+}
+
+impl ThinkingDisplay {
+    pub fn as_env_value(self) -> &'static str {
+        match self {
+            Self::Summarized => "summarized",
+            Self::Omitted => "omitted",
+        }
+    }
 }
 
 /// Resolved notice display policy, shared by every structured view surface.

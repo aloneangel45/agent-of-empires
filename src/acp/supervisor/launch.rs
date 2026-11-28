@@ -695,6 +695,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .as_deref()
                     .and_then(crate::session::environment::provider_override_env)
                     .unwrap_or_default(),
+                adapter_env_settings: (&resolved_cfg.acp).into(),
             },
             context_reset,
         ))

@@ -87,6 +87,7 @@ fn spawn_config(
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
         provider_routing: routing_for(provider),
         mcp_credentials: Default::default(),
     }

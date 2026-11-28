@@ -367,6 +367,8 @@ mod tests {
                 "compaction_reminder",
                 "compaction_reminder_percent",
                 "notice_display",
+                "claude_todo_tools",
+                "claude_thinking_display",
                 "notice_timeout_secs",
                 "silent_orphan_grace_secs",
                 "auto_stop_idle_secs",

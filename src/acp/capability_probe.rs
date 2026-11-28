@@ -72,6 +72,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         base_host_environment: Vec::new(),
+        adapter_env_settings: Default::default(),
     };
 
     // Probe-scoped id so it never collides with a real structured-view worker.

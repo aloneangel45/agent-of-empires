@@ -1,7 +1,7 @@
 //! `SpawnConfig` and agent subprocess spawning, including the environment
 //! filter that decides which host variables the agent sees.
 
-use crate::acp::agent_compat::ProxyCompat;
+use crate::acp::agent_compat::{AdapterEnvSettings, ProxyCompat};
 use crate::acp::agent_registry::AgentSpec;
 use crate::session::SandboxInfo;
 use agent_client_protocol::v1::schema::McpServer;
@@ -111,6 +111,8 @@ pub struct SpawnConfig {
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
     pub degraded: Option<String>,
+    /// `[acp]` settings behind the adapter's default env.
+    pub adapter_env_settings: AdapterEnvSettings,
 }
 
 impl SpawnConfig {
@@ -232,9 +234,9 @@ pub(super) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(St
 /// user-set value always wins.
 pub(super) fn adapter_default_env_pairs(config: &SpawnConfig) -> Vec<(String, String)> {
     crate::acp::agent_compat::ExpectedAgent::from_command(&config.spec.command)
-        .default_env()
-        .iter()
-        .map(|&(key, value)| (key.to_string(), value.to_string()))
+        .default_env(&config.adapter_env_settings)
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
 }
 
@@ -668,6 +670,7 @@ mod tests {
     use crate::acp::acp_client::test_helpers::{env_test_spawn_config, reset_fake_spawn_config};
     use crate::acp::acp_client::AcpClient;
     use crate::acp::state::{AcpSessionId, Event};
+    use crate::session::config::ThinkingDisplay;
     use std::collections::HashMap;
 
     fn applied_env(config: &SpawnConfig) -> HashMap<String, String> {
@@ -817,21 +820,25 @@ mod tests {
         );
     }
 
-    /// #5088: `claude-agent-acp` gets a summarized thinking default, other
-    /// adapters do not, and every explicit env layer wins over it.
+    /// #5088: `claude-agent-acp` gets AoE's thinking and todo-tool defaults,
+    /// other adapters get neither, and every explicit env layer wins.
     #[test]
     #[serial_test::serial]
-    fn claude_thinking_default_is_the_lowest_env_layer() {
-        const KEY: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+    fn claude_adapter_defaults_are_the_lowest_env_layer() {
+        const THINKING: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+        const TODO: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
         let tmp = tempfile::tempdir().unwrap();
         let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
         let config_path = crate::session::config::config_path().unwrap();
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let reg = crate::acp::agent_registry::AgentRegistry::with_defaults();
-        let stdio_value = |config: &SpawnConfig| {
+        let stdio_values = |config: &SpawnConfig| {
             let mut cmd = tokio::process::Command::new("/bin/true");
             apply_stdio_env(&mut cmd, config, &[]);
-            effective_env_value(cmd.as_std(), KEY)
+            (
+                effective_env_value(cmd.as_std(), THINKING),
+                effective_env_value(cmd.as_std(), TODO),
+            )
         };
 
         let base = || {
@@ -839,9 +846,16 @@ mod tests {
             config.spec = reg.get("claude").unwrap().clone();
             config
         };
-        let explicit = || vec![(KEY.to_string(), "omitted".to_string())];
-        let cases: [(&str, SpawnConfig, Option<&str>); 6] = [
-            ("default", base(), Some("summarized")),
+        let explicit = |key: &str, value: &str| vec![(key.to_string(), value.to_string())];
+        let settings = |claude_todo_tools, claude_thinking_display| AdapterEnvSettings {
+            claude_todo_tools,
+            claude_thinking_display,
+        };
+        let some = |thinking: &str, todo: Option<&str>| {
+            (Some(thinking.to_string()), todo.map(str::to_string))
+        };
+        let cases: [(&str, SpawnConfig, (Option<String>, Option<String>)); 9] = [
+            ("default", base(), some("summarized", Some("1"))),
             (
                 "absolute .exe path",
                 SpawnConfig {
@@ -852,7 +866,23 @@ mod tests {
                     .unwrap(),
                     ..base()
                 },
-                Some("summarized"),
+                some("summarized", Some("1")),
+            ),
+            (
+                "todo tools off sets nothing, never =0",
+                SpawnConfig {
+                    adapter_env_settings: settings(false, ThinkingDisplay::Summarized),
+                    ..base()
+                },
+                some("summarized", None),
+            ),
+            (
+                "thinking omitted",
+                SpawnConfig {
+                    adapter_env_settings: settings(true, ThinkingDisplay::Omitted),
+                    ..base()
+                },
+                some("omitted", Some("1")),
             ),
             (
                 "codex",
@@ -860,7 +890,7 @@ mod tests {
                     spec: reg.get("codex").unwrap().clone(),
                     ..base()
                 },
-                None,
+                (None, None),
             ),
             (
                 "custom",
@@ -868,33 +898,42 @@ mod tests {
                     spec: crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap(),
                     ..base()
                 },
-                None,
+                (None, None),
             ),
             (
                 "provider_env",
                 SpawnConfig {
-                    provider_env: explicit(),
+                    provider_env: [explicit(THINKING, "omitted"), explicit(TODO, "0")].concat(),
                     ..base()
                 },
-                Some("omitted"),
+                some("omitted", Some("0")),
             ),
             (
                 "environment",
                 SpawnConfig {
-                    host_environment: explicit(),
+                    host_environment: [explicit(THINKING, "omitted"), explicit(TODO, "0")].concat(),
                     ..base()
                 },
-                Some("omitted"),
+                some("omitted", Some("0")),
+            ),
+            (
+                "environment with todo tools off",
+                SpawnConfig {
+                    adapter_env_settings: settings(false, ThinkingDisplay::Summarized),
+                    host_environment: explicit(TODO, "1"),
+                    ..base()
+                },
+                some("summarized", Some("1")),
             ),
         ];
         for (name, config, want) in cases {
-            assert_eq!(stdio_value(&config).as_deref(), want, "{name}");
+            assert_eq!(stdio_values(&config), want, "{name}");
         }
 
         std::fs::write(&config_path, "[session]\ninherit_host_environment = true\n").unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[(KEY, "omitted")]);
+        let _env = crate::session::test_support::EnvGuard::set(&[(THINKING, "omitted")]);
         assert_eq!(
-            stdio_value(&base()).as_deref(),
+            stdio_values(&base()).0.as_deref(),
             Some("omitted"),
             "inherited"
         );

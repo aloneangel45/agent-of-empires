@@ -618,6 +618,7 @@ async fn killing_the_proxy_mid_turn_loses_the_integration() {
         mcp_servers: Vec::new(),
         claude_store_pin: None,
         base_host_environment: vec![],
+        adapter_env_settings: Default::default(),
     };
     let mut client = AcpClient::spawn(config, AcpSessionId("proxy-mid-turn".into()))
         .await

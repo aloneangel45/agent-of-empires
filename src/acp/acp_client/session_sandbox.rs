@@ -330,6 +330,8 @@ pub(super) fn agent_request_cwd(
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::env_test_spawn_config;
+    use crate::acp::agent_compat::AdapterEnvSettings;
+    use crate::session::config::ThinkingDisplay;
 
     fn sandbox(container_name: &str, container_workdir: Option<&str>) -> SandboxInfo {
         SandboxInfo {
@@ -656,23 +658,35 @@ mod tests {
         assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-session-request");
     }
 
-    /// The Claude thinking default crosses into the container, and a
-    /// `sandbox.environment` entry for the same key wins over it.
+    /// The Claude env defaults cross into the container, honor the settings,
+    /// and a `sandbox.environment` entry for the same key wins over them.
     #[test]
-    fn build_sandbox_docker_argv_claude_thinking_default_yields_to_sandbox_env() {
-        const KEY: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+    fn build_sandbox_docker_argv_claude_defaults_yield_to_sandbox_env() {
+        const THINKING: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+        const TODO: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
         let tmp = tempfile::tempdir().unwrap();
         let mut info = sandbox("aoe-sandbox-thinking", None);
         let argv =
             build_sandbox_docker_argv(&sandbox_config(tmp.path(), &info), &info, "/workspace/proj")
                 .unwrap();
-        assert_named_without_value(&argv, KEY, "summarized");
+        assert_named_without_value(&argv, THINKING, "summarized");
+        assert_named_without_value(&argv, TODO, "1");
 
-        info.extra_env = Some(vec![format!("{KEY}=omitted")]);
+        let mut config = sandbox_config(tmp.path(), &info);
+        config.adapter_env_settings = AdapterEnvSettings {
+            claude_todo_tools: false,
+            claude_thinking_display: ThinkingDisplay::Omitted,
+        };
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
+        assert_named_without_value(&argv, THINKING, "omitted");
+        assert_absent(&argv, TODO);
+
+        info.extra_env = Some(vec![format!("{THINKING}=omitted"), format!("{TODO}=0")]);
         let argv =
             build_sandbox_docker_argv(&sandbox_config(tmp.path(), &info), &info, "/workspace/proj")
                 .unwrap();
-        assert_delivered_by_env_file(&argv, KEY, "omitted");
+        assert_delivered_by_env_file(&argv, THINKING, "omitted");
+        assert_delivered_by_env_file(&argv, TODO, "0");
     }
 
     #[test]

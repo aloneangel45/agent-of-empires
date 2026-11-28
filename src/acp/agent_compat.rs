@@ -4,6 +4,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::InitializeResponse;
 
 use super::state::StartupErrorDetail;
+use crate::session::config::{AcpConfig, ThinkingDisplay};
 
 /// Single source of truth for the `claude-agent-acp` minimum-version floor.
 pub const CLAUDE_AGENT_ACP_MIN_VERSION: &str = "0.103.0";
@@ -72,11 +73,42 @@ impl ExpectedAgent {
     }
 
     /// Env defaults AoE gives this adapter.
-    pub fn default_env(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            // Opus 5 and Sonnet 5 otherwise default to `omitted`.
-            Self::ClaudeAgentAcp => &[("CLAUDE_CODE_THINKING_DISPLAY", "summarized")],
-            _ => &[],
+    pub fn default_env(self, settings: &AdapterEnvSettings) -> Vec<(&'static str, &'static str)> {
+        let mut env = Vec::new();
+        if self == Self::ClaudeAgentAcp {
+            if settings.claude_todo_tools {
+                env.push(("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1"));
+            }
+            env.push((
+                "CLAUDE_CODE_THINKING_DISPLAY",
+                settings.claude_thinking_display.as_env_value(),
+            ));
+        }
+        env
+    }
+}
+
+/// The `[acp]` settings that shape an adapter's default env.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterEnvSettings {
+    pub claude_todo_tools: bool,
+    pub claude_thinking_display: ThinkingDisplay,
+}
+
+impl Default for AdapterEnvSettings {
+    fn default() -> Self {
+        Self {
+            claude_todo_tools: true,
+            claude_thinking_display: ThinkingDisplay::default(),
+        }
+    }
+}
+
+impl From<&AcpConfig> for AdapterEnvSettings {
+    fn from(acp: &AcpConfig) -> Self {
+        Self {
+            claude_todo_tools: acp.claude_todo_tools,
+            claude_thinking_display: acp.claude_thinking_display,
         }
     }
 }
