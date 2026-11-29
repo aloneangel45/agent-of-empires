@@ -1017,6 +1017,9 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.proxy.clone_from(&config.proxy);
                             spawn_config.degraded.clone_from(&config.degraded);
+                            spawn_config
+                                .adapter_env_settings
+                                .clone_from(&config.adapter_env_settings);
                         }
                         None
                     }
@@ -3127,6 +3130,59 @@ mod tests {
 
         assert_eq!(
             config.adapter_env_settings,
+            AdapterEnvSettings {
+                claude_todo_tools: false,
+                claude_thinking_display: ThinkingDisplay::Omitted,
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn respawn_retains_the_reread_adapter_env_settings() {
+        use crate::acp::agent_compat::AdapterEnvSettings;
+        use crate::session::config::ThinkingDisplay;
+
+        let (_home, _temp) = isolate_home();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("config.toml"),
+            "[acp]\nclaude_todo_tools = false\nclaude_thinking_display = \"omitted\"\n",
+        )
+        .unwrap();
+
+        let id = "s-retain-env";
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4343);
+        let sup = Supervisor::new(VecSink::new())
+            .with_process_control(control)
+            .with_launcher(Arc::new(move |config: SpawnConfig, session_id| {
+                Box::pin(async move {
+                    let lease = config.launch_lease.clone().expect("respawn lease");
+                    lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                    assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
+                    save_attested_test_record(&session_id.0, 4343, config.generation);
+                    let (client, _tx) = AcpClient::fake_for_test(session_id);
+                    Ok(client.with_runner_pid(4343))
+                })
+            }));
+        let mut config = runner_config(worker_registry::socket_path_for(id).unwrap());
+        config.adapter_env_settings = AdapterEnvSettings::default();
+        save_attested_test_record(id, 4343, 0);
+        let lease = sup
+            .test_install_runner(id, config.clone(), Some(attested_test_identity(4343, 0)))
+            .await;
+        let driver = recovery_test_drain(&sup, id);
+        assert!(driver.respawn(&lease, config).await.is_some());
+
+        let retained = match sup.workers.lock().await.get(id).map(|handle| &handle.kind) {
+            Some(WorkerKind::Runner { spawn_config }) => spawn_config.adapter_env_settings,
+            _ => panic!("runner handle expected"),
+        };
+        assert_eq!(
+            retained,
             AdapterEnvSettings {
                 claude_todo_tools: false,
                 claude_thinking_display: ThinkingDisplay::Omitted,
