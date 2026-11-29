@@ -3482,6 +3482,7 @@ function AppContent({
 
             {switchViewTarget && switchViewSession && (
               <SwitchViewDialog
+                key={switchViewTarget.sessionId}
                 {...(switchViewTarget.toStructured
                   ? {
                       toStructured: true as const,
