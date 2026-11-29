@@ -17,9 +17,9 @@
 cargo build                         # TUI + daemon, no Node needed
 cargo build --features web          # web dashboard, requires Node and npm
 cargo build --profile dev-release   # optimized local build without LTO
-cargo test
-cargo fmt
-cargo clippy
+cargo test --workspace
+cargo fmt --all
+cargo clippy --workspace
 AGENT_OF_EMPIRES_DEBUG=1 cargo run
 ```
 
@@ -119,8 +119,8 @@ for the harness API.
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branches, titles and the PR
 template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
 
-- Before review, run `cargo fmt`, `cargo clippy`, and `cargo test`, adding
-  `--features web` when relevant.
+- Before review, run the checks in [CONTRIBUTING.md](CONTRIBUTING.md), adding
+  `--features web` to Clippy and tests when relevant.
 - For `web/` changes also run its format, lint, type, and applicable test checks
   from `web/AGENTS.md`, including the coverage matrix requirement.
 - Push once per round of fixes, not after each small change: every push to a
@@ -137,6 +137,13 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   areas.
 - When reviewing, follow the [rubric](CONTRIBUTING.md#review-rubric), and treat
   documentation a PR leaves materially stale as a finding worth raising.
+- When reviewing, check open issues and epics (and ADRs/`CONTEXT.md`) for the
+  architectural or design direction a change touches. Agent support is migrating
+  out of core into plugins (#5308, #5289): agent-specific behavior belongs in a
+  plugin rather than in core, except the fallbacks the plan keeps there (for
+  example pane detection while a plugin is missing or disabled). A PR that
+  contradicts an agreed migration plan is a blocking finding even when it is
+  locally correct; name the issue or ADR it conflicts with.
 
 Codecov gates web changes at 75% patch coverage and prevents a project drop
 beyond its threshold. Do not add tautological tests merely to move coverage.
