@@ -35,6 +35,12 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     // Throwaway absolute cwd: `session/new` requires an existing absolute
     // directory, but a handshake writes nothing to it.
     let tmp = tempfile::tempdir()?;
+    let adapter_env_settings = tokio::task::spawn_blocking(|| {
+        crate::acp::agent_compat::AdapterEnvSettings::from(
+            &crate::session::Config::load_or_warn().acp,
+        )
+    })
+    .await?;
 
     let config = SpawnConfig {
         launch_lease: None,
@@ -72,7 +78,7 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         provider_routing: Vec::new(),
         mcp_credentials: Default::default(),
         base_host_environment: Vec::new(),
-        adapter_env_settings: Default::default(),
+        adapter_env_settings,
     };
 
     // Probe-scoped id so it never collides with a real structured-view worker.
