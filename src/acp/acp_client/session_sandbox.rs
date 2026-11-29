@@ -661,9 +661,11 @@ mod tests {
     /// The Claude env defaults cross into the container, honor the settings,
     /// and a `sandbox.environment` entry for the same key wins over them.
     #[test]
+    #[serial_test::serial]
     fn build_sandbox_docker_argv_claude_defaults_yield_to_sandbox_env() {
         const THINKING: &str = "CLAUDE_CODE_THINKING_DISPLAY";
         const TODO: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
+        let _home = crate::session::test_support::isolate_app_dir();
         let tmp = tempfile::tempdir().unwrap();
         let mut info = sandbox("aoe-sandbox-thinking", None);
         let argv =
