@@ -782,10 +782,39 @@ fn revival_pending_clears_on(status: Status) -> bool {
     )
 }
 
-/// The Retry attempt that owns a row's `Starting`, by session id. Never held across an await.
-/// Order: `instances`, then the supervisor's `workers`, then this map; `retired_through` is read
-/// before this map is locked.
+/// The Retry attempt that owns a row's `Starting`, by session id; a frame that settles the row
+/// removes its entry. Never held across an await. Order: `instances`, then the supervisor's
+/// `workers`, then this map; a session's seq counter may be held when this map is taken
+/// ([`StartupErrorClaim`]), so nothing takes a counter while holding it. `retired_through` is
+/// read before this map is locked.
 pub(crate) type RetryStarting = std::sync::Mutex<std::collections::HashMap<String, RetryAttempt>>;
+
+/// A failed attempt's right to publish its startup error, re-checked when its seq is allocated.
+/// Watermarks are read under the owner lock, so the error is either allocated below a later
+/// attempt's watermark or not at all.
+pub(crate) struct StartupErrorClaim<'a> {
+    owners: &'a RetryStarting,
+    id: &'a str,
+    attempt: u64,
+}
+
+impl StartupErrorClaim<'_> {
+    /// The owner lock, while this attempt still owns an unsettled row.
+    pub(crate) fn owned(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, std::collections::HashMap<String, RetryAttempt>>> {
+        #[cfg(test)]
+        retry_test_gate::BlockingGate::wait(&format!("{}#claim", self.id));
+        let owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+        if !owners
+            .get(self.id)
+            .is_some_and(|owner| owner.attempt == self.attempt && !owner.rolled_back)
+        {
+            return None;
+        }
+        Some(owners)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RetryAttempt {
@@ -1014,11 +1043,12 @@ impl RetryStartingGuard {
         let mut instances = state.instances.write().await;
         let inst = instances.iter_mut().find(|i| i.id == id)?;
         let attempt = NEXT_RETRY_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let watermark = state.acp_supervisor.latest_seq(id);
         let mut owners = state
             .retry_starting
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Under the owner lock, where a failed attempt allocates its startup error.
+        let watermark = state.acp_supervisor.latest_seq(id);
         let took_over = inst.status == Status::Starting;
         let origin = match (inst.status, owners.get(id)) {
             (Status::Starting, _) if epoch.is_none() => return None,
@@ -1067,18 +1097,20 @@ impl RetryStartingGuard {
     /// The watermark moves up to now, so frames before the launch stay the retired worker's.
     pub(crate) async fn admit(&mut self, epoch: u64) {
         let _instances = self.state.instances.write().await;
-        let watermark = self.state.acp_supervisor.latest_seq(&self.id);
-        if let Some(owner) = self
+        let mut owners = self
             .state
             .retry_starting
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        let watermark = self.state.acp_supervisor.latest_seq(&self.id);
+        if let Some(owner) = owners
             .get_mut(&self.id)
             .filter(|owner| owner.attempt == self.attempt)
         {
             owner.epoch = Some(epoch);
             owner.watermark = owner.watermark.max(watermark);
         }
+        drop(owners);
         self.epoch = Some(epoch);
     }
 
@@ -1186,13 +1218,18 @@ async fn revert_retry_starting(
                 attempt,
                 "Retry from a resumed stop failed; publishing its startup error"
             );
-            // The seq is allocated under `instances`, as `begin` reads its watermark, so a later
-            // attempt's watermark is at or above it and the error cannot end that attempt's
-            // Starting. Queueing and the store come after `instances` is released.
-            let persisted = state
+            drop(instances);
+            let claim = StartupErrorClaim {
+                owners: &state.retry_starting,
+                id,
+                attempt,
+            };
+            if let Some(persisted) = state
                 .acp_supervisor
-                .queue_startup_error(id, message, instances);
-            persisted.wait();
+                .queue_startup_error_for(id, message, claim)
+            {
+                persisted.wait();
+            }
             return;
         }
         let restored = commit_status_intent(inst, StatusPolicy::Authoritative, origin.prior());
@@ -1722,6 +1759,75 @@ pub(crate) mod retry_test_gate {
                 let _ = release.send(());
             }
             GATES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(gated, _)| gated != &self.id);
+        }
+    }
+
+    type BlockingSlot = (
+        Option<oneshot::Sender<()>>,
+        Option<std::sync::mpsc::Receiver<()>>,
+    );
+    static BLOCKING_GATES: std::sync::Mutex<Vec<(String, BlockingSlot)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Test-only: parks a startup error's allocation, which runs off the async workers, until
+    /// released: with `id#counter`, before it takes the session's seq counter; with `id#claim`,
+    /// holding the counter, before it re-checks ownership; with `id#allocate`, past the claim,
+    /// before it allocates. A parked thread gives up after 30 s, and dropping the gate
+    /// releases it.
+    pub(crate) struct BlockingGate {
+        id: String,
+        release: Option<std::sync::mpsc::SyncSender<()>>,
+    }
+
+    impl BlockingGate {
+        /// The gate, and a receiver that fires when an allocation parks at it.
+        pub(crate) fn arm(id: &str) -> (Self, oneshot::Receiver<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            BLOCKING_GATES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((id.to_owned(), (Some(entered_tx), Some(release_rx))));
+            let gate = Self {
+                id: id.to_owned(),
+                release: Some(release_tx),
+            };
+            (gate, entered_rx)
+        }
+
+        pub(crate) fn release(mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+
+        pub(crate) fn wait(id: &str) {
+            let gate = {
+                let mut gates = BLOCKING_GATES.lock().unwrap_or_else(|e| e.into_inner());
+                gates
+                    .iter_mut()
+                    .find(|(gated, _)| gated == id)
+                    .map(|(_, (entered, release))| (entered.take(), release.take()))
+            };
+            if let Some((entered, Some(release))) = gate {
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                }
+                // A dropped gate disconnects the channel, which releases the thread too.
+                let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+            }
+        }
+    }
+
+    impl Drop for BlockingGate {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            BLOCKING_GATES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|(gated, _)| gated != &self.id);
@@ -3212,6 +3318,220 @@ mod tests {
                 .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
                 .count();
             assert_eq!(published, 1, "{case}");
+        }
+    }
+
+    /// #6208: a failed Retry's rollback releases `instances` before it waits on the session's
+    /// seq counter, and allocates its startup error under the owner lock only while it still
+    /// owns an unsettled row. So a later Retry's watermark, read under that lock, is at or above
+    /// the error, or the error is never published.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn a_rolled_back_retry_waits_for_the_counter_outside_the_rows_lock() {
+        use crate::acp::supervisor::SupervisorError;
+        use retry_test_gate::BlockingGate;
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let spawn_error =
+            || SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn("boom".into()));
+        let errors = |state: &Arc<AppState>, id: &str| -> Vec<u64> {
+            state
+                .acp_event_store
+                .replay_from(id, 0)
+                .into_iter()
+                .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
+                .map(|(seq, _)| seq)
+                .collect()
+        };
+        async fn parks(entered: tokio::sync::oneshot::Receiver<()>, what: &str) {
+            tokio::time::timeout(Duration::from_secs(10), entered)
+                .await
+                .unwrap_or_else(|_| panic!("{what}"))
+                .expect("gate open");
+        }
+        for case in [
+            "two-retries-full-queue",
+            "later-retry-before-allocation",
+            "later-retry-during-allocation",
+            "settled-before-allocation",
+        ] {
+            let mut inst = stopped_structured_instance();
+            inst.status = Status::Idle;
+            let id = inst.id.clone();
+            let state = test_support::build_test_app_state(vec![inst]);
+            state.acp_supervisor.hydrate_seqs([(id.clone(), 5)]);
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            await_subscribed(&state).await;
+            let mut changes = state.status_tx.subscribe();
+            let begin = |origin| RetryStartingGuard::begin(&state, &id, origin, NO_LAUNCH);
+            let row = || async { state.instances.read().await[0].status };
+            let later = match case {
+                "two-retries-full-queue" => {
+                    let (entered_tx, entered) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
+                    state.acp_supervisor.test_run_on_writer(move || {
+                        entered_tx.send(()).expect("test waits");
+                        let _ = held.recv_timeout(Duration::from_secs(30));
+                    });
+                    entered
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the writer is held");
+                    state.acp_supervisor.test_fill_write_queue();
+                    let a = begin(RetryOrigin::ResumedStop)
+                        .await
+                        .expect("a resumed stop starts");
+                    a.fail("codex", &spawn_error());
+                    // A allocates, then waits for a slot holding the counter.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while state.acp_supervisor.latest_seq(&id) == 5 {
+                        assert!(Instant::now() < deadline, "{case}: A allocates its error");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        state.acp_supervisor.test_seq_counter_held(&id),
+                        "{case}: A holds the counter"
+                    );
+                    let (gate, entered) = BlockingGate::arm(&format!("{id}#counter"));
+                    let b = begin(RetryOrigin::Error)
+                        .await
+                        .unwrap_or_else(|| panic!("{case}: B takes over"));
+                    b.fail("codex", &spawn_error());
+                    parks(entered, "B's rollback reaches the counter").await;
+                    drop(
+                        tokio::time::timeout(Duration::from_secs(5), state.instances.read())
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!(
+                                    "{case}: the rows stay readable while B waits on the counter"
+                                )
+                            }),
+                    );
+                    assert!(
+                        state.acp_supervisor.test_seq_counter_held(&id),
+                        "{case}: A still holds the counter"
+                    );
+                    assert_eq!(state.acp_supervisor.latest_seq(&id), 6, "{case}");
+                    gate.release();
+                    release.send(()).expect("the writer is held");
+                    drained(&state).await;
+                    None
+                }
+                "later-retry-before-allocation" | "settled-before-allocation" => {
+                    let (gate, entered) = BlockingGate::arm(&format!("{id}#claim"));
+                    begin(RetryOrigin::ResumedStop)
+                        .await
+                        .expect("a resumed stop starts")
+                        .fail("codex", &spawn_error());
+                    parks(entered, "B's rollback holds the counter").await;
+                    let later = if case == "later-retry-before-allocation" {
+                        Some(
+                            begin(RetryOrigin::Error)
+                                .await
+                                .unwrap_or_else(|| panic!("{case}: C takes over")),
+                        )
+                    } else {
+                        // The new worker reports: the row settles and its owner is forgotten.
+                        state
+                            .acp_events_tx
+                            .send(AcpBroadcastFrame {
+                                session_id: id.clone(),
+                                seq: 100,
+                                event: Arc::new(crate::acp::Event::AcpSessionAssigned {
+                                    acp_session_id: "acp-new".into(),
+                                }),
+                                worker_generation: None,
+                                sidebar_status: Some(Status::Idle),
+                            })
+                            .expect("listener is subscribed");
+                        loop {
+                            let change =
+                                tokio::time::timeout(Duration::from_secs(10), changes.recv())
+                                    .await
+                                    .expect("the frame settles the row")
+                                    .expect("status channel open");
+                            if change.new == Status::Idle {
+                                break;
+                            }
+                        }
+                        assert!(
+                            !state.retry_starting.lock().unwrap().contains_key(&id),
+                            "{case}: the settle forgets the owner"
+                        );
+                        None
+                    };
+                    gate.release();
+                    drained(&state).await;
+                    later
+                }
+                "later-retry-during-allocation" => {
+                    let (gate, entered) = BlockingGate::arm(&format!("{id}#allocate"));
+                    begin(RetryOrigin::ResumedStop)
+                        .await
+                        .expect("a resumed stop starts")
+                        .fail("codex", &spawn_error());
+                    parks(entered, "B's rollback holds the owner lock").await;
+                    let c = tokio::spawn({
+                        let (state, id) = (state.clone(), id.clone());
+                        async move {
+                            RetryStartingGuard::begin(&state, &id, RetryOrigin::Error, NO_LAUNCH)
+                                .await
+                        }
+                    });
+                    // C holds `instances` and waits for the owner lock, or has begun if B let it go.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while state.instances.try_read().is_ok() && !c.is_finished() {
+                        assert!(Instant::now() < deadline, "{case}: C begins");
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    gate.release();
+                    let later = tokio::time::timeout(Duration::from_secs(10), c)
+                        .await
+                        .expect("C begins")
+                        .expect("C's task")
+                        .unwrap_or_else(|| panic!("{case}: C takes over"));
+                    drained(&state).await;
+                    Some(later)
+                }
+                _ => unreachable!(),
+            };
+            // Every error frame reaches the listener before the sentinel's.
+            let mut sentinel = stopped_structured_instance();
+            sentinel.status = Status::Idle;
+            let sentinel_id = sentinel.id.clone();
+            state.instances.write().await.push(sentinel);
+            state
+                .acp_supervisor
+                .publish_startup_error(&sentinel_id, "sentinel".into());
+            loop {
+                let change = tokio::time::timeout(Duration::from_secs(10), changes.recv())
+                    .await
+                    .expect("the sentinel's error lands")
+                    .expect("status channel open");
+                if change.instance_id == sentinel_id {
+                    break;
+                }
+            }
+            let got = (errors(&state, &id), row().await);
+            let want = match case {
+                "two-retries-full-queue" => (vec![6, 7], Status::Error),
+                "later-retry-before-allocation" => (vec![], Status::Starting),
+                "later-retry-during-allocation" => (vec![6], Status::Starting),
+                _ => (vec![], Status::Idle),
+            };
+            if case == "later-retry-during-allocation" {
+                let rows = state.instances.read().await;
+                assert!(
+                    retired_before_retry(&state.retry_starting, &rows[0], 6, None),
+                    "{case}: C's watermark is at or above B's error"
+                );
+            }
+            assert_eq!(got, want, "{case}");
+            if let Some(later) = later {
+                later.disarm();
+            }
+            listener.abort();
+            let _ = listener.await;
         }
     }
 
