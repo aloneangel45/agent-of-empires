@@ -4223,7 +4223,7 @@ mod tests {
 id = "aoe.takeover"
 name = "Takeover"
 version = "1.0.0"
-api_version = 32
+api_version = 33
 capabilities = ["acp.agent.provide"]
 
 [[agent_integrations]]
